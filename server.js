@@ -144,6 +144,19 @@ db.exec(`
     created_at TEXT DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS inversor_pagos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inversor_id INTEGER NOT NULL,
+    fecha TEXT NOT NULL,
+    monto REAL NOT NULL,
+    aplicado_interes REAL DEFAULT 0,
+    aplicado_capital REAL DEFAULT 0,
+    transaccion_ids TEXT,
+    cierra INTEGER DEFAULT 0,
+    notas TEXT,
+    created_at TEXT DEFAULT (datetime('now'))
+  );
+
   CREATE TABLE IF NOT EXISTS sesiones (
     usuario TEXT PRIMARY KEY,
     historial TEXT DEFAULT '[]',
@@ -1896,12 +1909,93 @@ function getInversoresActivos() {
   return db.prepare("SELECT * FROM inversores WHERE estado = 'ACTIVO' ORDER BY inversor").all();
 }
 
+// ── CUÁNTO SE LE DEBE A UN INVERSOR ───────────────────────────────────────────
+// El interés corre sobre el saldo que queda, no sobre el capital original. Si
+// hubo devoluciones parciales, seguir cobrando interés sobre plata ya devuelta
+// es cobrarle de más al negocio. Así que la cuenta se hace por tramos: hasta
+// cada pago se acumula interés sobre lo que había, el pago cancela primero el
+// interés corrido y recién después capital, y desde ahí el interés sigue
+// corriendo sobre lo que quedó.
+//
+// Cuando no hay pagos parciales la cuenta da exactamente lo mismo que la
+// fórmula de siempre, así que todo lo que ya consultaba la deuda —el tablero,
+// el patrimonio, los vencimientos— sigue dando igual.
+
+function invTieneCol(tabla, col) {
+  try { return db.prepare(`PRAGMA table_info(${tabla})`).all().some(c => c.name === col); }
+  catch (e) { return false; }
+}
+
+function diasEntre(desde, hasta) {
+  return Math.max(0, Math.floor((new Date(hasta) - new Date(desde)) / 86400000));
+}
+
+/** Los pagos parciales de un inversor, en orden. Vacío si la tabla no existe todavía. */
+function pagosDeInversor(inversorId) {
+  try {
+    return db.prepare("SELECT * FROM inversor_pagos WHERE inversor_id = ? ORDER BY fecha ASC, id ASC").all(inversorId);
+  } catch (e) { return []; }
+}
+
+/** La cuenta completa: qué queda de capital, qué interés corrió, qué se devolvió. */
+function estadoInversor(inversor, hasta) {
+  const corte = hasta || new Date().toISOString().slice(0, 10);
+  const tasa = inversor.tasa || 0;
+  let capital = inversor.capital, interes = 0, desde = inversor.fecha_ingreso;
+  let devuelto = 0, devCapital = 0, devInteres = 0;
+  const pagos = pagosDeInversor(inversor.id);
+
+  for (const p of pagos) {
+    if (p.fecha > corte) break;
+    interes += capital * tasa * (diasEntre(desde, p.fecha) / 365);
+    desde = p.fecha;
+    let resto = p.monto;
+    const aInteres = Math.min(resto, interes); interes -= aInteres; resto -= aInteres;
+    const aCapital = Math.min(resto, capital); capital -= aCapital; resto -= aCapital;
+    devuelto += p.monto; devInteres += aInteres; devCapital += aCapital;
+  }
+  interes += capital * tasa * (diasEntre(desde, corte) / 365);
+
+  const r = n => Math.round(n * 100) / 100;
+  return {
+    capital_pendiente: r(capital), interes_corrido: r(interes), deuda: r(capital + interes),
+    devuelto: r(devuelto), devuelto_capital: r(devCapital), devuelto_interes: r(devInteres),
+    cantidad_pagos: pagos.length, saldado: r(capital + interes) <= 0.01
+  };
+}
+
 function calcularDeudaInversor(inversor) {
-  const diasTranscurridos = Math.floor(
-    (new Date() - new Date(inversor.fecha_ingreso)) / (1000 * 60 * 60 * 24)
-  );
-  const interesesAcumulados = inversor.capital * inversor.tasa * (diasTranscurridos / 365);
-  return inversor.capital + interesesAcumulados;
+  return estadoInversor(inversor).deuda;
+}
+
+/** Busca por #id o por nombre. Si hay homónimos, prefiere el que está activo. */
+function buscarInversor(ref) {
+  const s = String(ref == null ? "" : ref).trim().replace(/^#/, "");
+  if (!s) return null;
+  if (/^\d+$/.test(s)) return db.prepare("SELECT * FROM inversores WHERE id = ?").get(parseInt(s, 10));
+  return db.prepare("SELECT * FROM inversores WHERE LOWER(inversor) = LOWER(?) ORDER BY (estado = 'ACTIVO') DESC, id DESC").get(s);
+}
+
+/** Todo lo que este inversor movió en la caja: alta, devoluciones e intereses. */
+function movimientosInversor(nombre) {
+  return db.prepare("SELECT * FROM transacciones WHERE fuente = 'inversor' AND LOWER(proveedor) = LOWER(?) ORDER BY fecha ASC, id ASC").all(nombre);
+}
+
+/** Escribe un egreso de caja del inversor, con kg de carne si el sistema los lleva. */
+async function egresoInversor({ fecha, concepto, detalle, monto, proveedor, tc }) {
+  if (invTieneCol("transacciones", "egreso_kg") && typeof getPrecioReferencia === "function") {
+    const mag = await getPrecioReferencia(fecha);
+    const precio = mag && mag.precio ? mag.precio : null;
+    const kg = precio ? monto / precio : 0;
+    const r = db.prepare(`INSERT INTO transacciones (fecha, concepto, detalle, ingreso, egreso, ingreso_kg, egreso_kg, precio_mag, semana_mag, proveedor, tc, fuente)
+      VALUES (?, ?, ?, 0, ?, 0, ?, ?, ?, ?, ?, 'inversor')`)
+      .run(fecha, concepto, detalle, monto, kg, precio, mag ? mag.semana : null, proveedor, precio || 0);
+    return { id: r.lastInsertRowid, kg, precio };
+  }
+  const r = db.prepare(`INSERT INTO transacciones (fecha, concepto, detalle, ingreso, egreso, proveedor, tc, fuente)
+    VALUES (?, ?, ?, 0, ?, ?, ?, 'inversor')`)
+    .run(fecha, concepto, detalle, monto, proveedor, tc || 0);
+  return { id: r.lastInsertRowid, kg: 0, precio: null };
 }
 
 // ── CICLO GANADERO (marzo a marzo) ────────────────────────────────────────────
@@ -2182,6 +2276,15 @@ ${eventos && eventos.ACCIONES ? eventos.ACCIONES : ""}
 {"accion":"nuevo_inversor","inversor":"nombre","capital":0,"tasa":0.08,"notas":""}
 {"accion":"pago_inversor","inversor":"nombre","fecha":"YYYY-MM-DD"}
 // nuevo_inversor: el capital ENTRA como ingreso de cash automáticamente. pago_inversor: SALE el cash (capital + intereses acumulados) y cierra al inversor.
+{"accion":"pago_parcial_inversor","inversor":"nombre","monto":0,"fecha":"YYYY-MM-DD","notas":""}
+{"accion":"ver_inversor","inversor":"nombre"}
+{"accion":"editar_inversor","id":0,"fecha":"YYYY-MM-DD","capital":0,"tasa":0.08,"nombre":"","notas":""}
+{"accion":"borrar_inversor","id":0}
+{"accion":"deshacer_pago_inversor","id":0}
+// pago_parcial_inversor: devolución A CUENTA. Cancela primero el interés corrido y después capital, y el inversor queda ABIERTO hasta llegar a cero. Ej: "le devolví 5000 a Pablo" → pago_parcial_inversor. Usar pago_inversor SOLO cuando cancela todo y se cierra ("le pagué todo a Pablo", "cerramos con Pablo").
+// editar_inversor: corrige una ficha mal cargada. Mandá SOLO los campos que cambian. Identificalo por "id" (el número que muestra ver_inversores) o por "inversor":"nombre". Corregir la fecha es lo más común porque los intereses se cuentan desde ahí, y la corrección arrastra también el ingreso de cash en el flujo.
+// borrar_inversor: borra la ficha Y todos los movimientos de caja que generó. Es para cuando el alta fue un error. Si el inversor cobró y se fue, eso es pago_inversor, no borrar.
+// deshacer_pago_inversor: vuelve atrás una devolución ya cargada. El "id" es el número de pago que muestra ver_inversor.
 {"accion":"borrar_transaccion","id":0}
 {"accion":"editar_transaccion","id":0,"concepto":"","detalle":"","egreso":0,"ingreso":0,"proveedor":"","fecha":"YYYY-MM-DD"}
 {"accion":"ver_ultimos"}
@@ -2536,7 +2639,7 @@ async function ejecutarAccion(accion) {
   // dejar los kg en 0.
   if (cheques && cheques.MANEJA.includes(accion.accion)) {
     const _mag = await getPrecioReferencia(accion.fecha || accion.fecha_cobro || new Date().toISOString().split("T")[0]);
-    const _r = cheques.ejecutarAccion(db, accion, { moneda: "ARS", precio_mag: _mag && _mag.precio, semana_mag: _mag && _mag.semana });
+    const _r = cheques.ejecutarAccion(db, accion, { moneda: "ARS", lleva_kg: true, precio_mag: _mag && _mag.precio, semana_mag: _mag && _mag.semana });
     if (_r != null) return _r;
   }
   const hoy = new Date().toISOString().split("T")[0];
@@ -2671,33 +2774,213 @@ async function ejecutarAccion(accion) {
     return `✅ Inversor registrado!\n👤 ${inversor}\n💰 Capital: $${fmt(cap)} ARS · ${fmtKg(capKg)} kg carne\n📥 Ingresó al flujo como cash\n📈 Tasa: ${(parseFloat(tasa || 0.08) * 100).toFixed(1)}% anual sobre kg\n📅 ${fecha}`;
   }
 
-  // PAGO / DEVOLUCIÓN A INVERSOR (sale cash: capital + intereses)
+  // ── INVERSORES: PAGOS, CORRECCIONES Y VUELTA ATRÁS ─────────────────────────
+  // Un inversor vive en dos lugares: su ficha y los movimientos de caja que
+  // generó. Cualquier cosa que se toque acá corrige los dos juntos, porque si
+  // se corrige uno solo el flujo de caja queda mintiendo.
+  const MON_INV = invTieneCol("transacciones", "egreso_kg") ? "ARS" : "USD";
+
+  // PAGO TOTAL — cancela todo lo que queda y cierra la ficha
   if (accion.accion === "pago_inversor" || accion.accion === "devolucion_inversor") {
-    const inv = db.prepare("SELECT * FROM inversores WHERE LOWER(inversor) = LOWER(?) AND estado = 'ACTIVO'").get(accion.inversor);
-    if (!inv) return `❌ No encontré un inversor activo llamado "${accion.inversor}".`;
+    const inv = buscarInversor(accion.id != null ? accion.id : accion.inversor);
+    if (!inv) return `❌ No encontré un inversor llamado "${accion.inversor}".`;
+    if (inv.estado !== "ACTIVO") return `❌ ${inv.inversor} ya está cerrado (${inv.estado}).`;
     const fecha = accion.fecha || hoy;
-    const deudaTotal = calcularDeudaInversor(inv);
-    const interes = Math.round((deudaTotal - inv.capital) * 100) / 100;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return "❌ La fecha tiene que ser YYYY-MM-DD.";
 
-    // Precio MAG del día del pago para conversiones
-    const magPago = await getPrecioReferencia(fecha);
-    const precioPago = magPago?.precio || null;
-    const capitalKg = precioPago ? inv.capital / precioPago : 0;
-    const interesKg = precioPago && interes > 0 ? interes / precioPago : 0;
+    const est = estadoInversor(inv, fecha);
+    const capital = est.capital_pendiente;
+    const interes = est.interes_corrido;
+    const total = est.deuda;
+    if (total <= 0) return `✅ A ${inv.inversor} ya no se le debe nada.`;
 
-    // Egreso 1: devolución del capital
-    db.prepare(`INSERT INTO transacciones (fecha, concepto, detalle, ingreso, egreso, ingreso_kg, egreso_kg, precio_mag, semana_mag, proveedor, tc, fuente)
-      VALUES (?, 'DEVOLUCION INVERSOR', ?, 0, ?, 0, ?, ?, ?, ?, ?, 'inversor')`)
-      .run(fecha, `Devolución capital ${inv.inversor}`, inv.capital, capitalKg, precioPago, magPago?.semana || null, inv.inversor, precioPago || 0);
-    // Egreso 2: intereses (si hay)
-    if (interes > 0) {
-      db.prepare(`INSERT INTO transacciones (fecha, concepto, detalle, ingreso, egreso, ingreso_kg, egreso_kg, precio_mag, semana_mag, proveedor, tc, fuente)
-        VALUES (?, 'INTERESES', ?, 0, ?, 0, ?, ?, ?, ?, ?, 'inversor')`)
-        .run(fecha, `Intereses inversor ${inv.inversor}`, interes, interesKg, precioPago, magPago?.semana || null, inv.inversor, precioPago || 0);
+    const ids = [];
+    if (capital > 0) {
+      const t = await egresoInversor({ fecha, concepto: "DEVOLUCION INVERSOR", detalle: `Devolución capital ${inv.inversor}`, monto: capital, proveedor: inv.inversor, tc });
+      ids.push(t.id);
     }
+    if (interes > 0) {
+      const t = await egresoInversor({ fecha, concepto: "INTERESES", detalle: `Intereses inversor ${inv.inversor}`, monto: interes, proveedor: inv.inversor, tc });
+      ids.push(t.id);
+    }
+    try {
+      db.prepare(`INSERT INTO inversor_pagos (inversor_id, fecha, monto, aplicado_interes, aplicado_capital, transaccion_ids, cierra, notas)
+        VALUES (?, ?, ?, ?, ?, ?, 1, ?)`)
+        .run(inv.id, fecha, total, interes, capital, ids.join(","), accion.notas || "");
+    } catch (e) {}
     db.prepare("UPDATE inversores SET estado = 'PAGADO', deuda_actual = 0 WHERE id = ?").run(inv.id);
 
-    return `✅ Inversor pagado!\n👤 ${inv.inversor}\n💵 Capital: $${fmt(inv.capital)} ARS · ${fmtKg(capitalKg)} kg\n📈 Intereses: $${fmt(interes)} ARS · ${fmtKg(interesKg)} kg\n📤 Salida total: $${fmt(deudaTotal)} ARS`;
+    const previo = est.devuelto > 0 ? `\n↩️ Ya había devuelto antes: $${fmt(est.devuelto)}` : "";
+    return `✅ Inversor pagado y cerrado\n👤 ${inv.inversor} [#${inv.id}]\n📅 ${fecha}\n💵 Capital devuelto: $${fmt(capital)}\n📈 Intereses: $${fmt(interes)}\n📤 Salida total del flujo: $${fmt(total)} ${MON_INV}${previo}`;
+  }
+
+  // PAGO PARCIAL — devolución a cuenta, la ficha queda abierta
+  if (accion.accion === "pago_parcial_inversor" || accion.accion === "pago_cuenta_inversor") {
+    const inv = buscarInversor(accion.id != null ? accion.id : accion.inversor);
+    if (!inv) return `❌ No encontré ese inversor. Decí "ver inversores" para ver la lista con sus números.`;
+    if (inv.estado !== "ACTIVO") return `❌ ${inv.inversor} ya está cerrado (${inv.estado}). No se le pueden cargar pagos.`;
+    const monto = parseFloat(accion.monto);
+    if (!(monto > 0)) return "❌ Necesito el monto del pago.";
+    const fecha = accion.fecha || hoy;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return "❌ La fecha tiene que ser YYYY-MM-DD.";
+    if (fecha < inv.fecha_ingreso)
+      return `❌ El pago (${fecha}) es anterior al ingreso del capital (${inv.fecha_ingreso}).\nSi la fecha de ingreso está mal cargada, corregila con "editar inversor ${inv.inversor} fecha ...".`;
+
+    const antes = estadoInversor(inv, fecha);
+    if (monto > antes.deuda + 0.01)
+      return `❌ Son $${fmt(monto)} pero al ${fecha} la deuda es $${fmt(antes.deuda)} (capital $${fmt(antes.capital_pendiente)} + interés $${fmt(antes.interes_corrido)}).\nSi querés cancelarlo del todo, decí "pagué todo al inversor ${inv.inversor}".`;
+
+    const aInteres = Math.round(Math.min(monto, antes.interes_corrido) * 100) / 100;
+    const aCapital = Math.round((monto - aInteres) * 100) / 100;
+
+    const ids = [];
+    if (aInteres > 0) {
+      const t = await egresoInversor({ fecha, concepto: "INTERESES", detalle: `Intereses inversor ${inv.inversor}`, monto: aInteres, proveedor: inv.inversor, tc });
+      ids.push(t.id);
+    }
+    if (aCapital > 0) {
+      const t = await egresoInversor({ fecha, concepto: "DEVOLUCION INVERSOR", detalle: `Devolución parcial capital ${inv.inversor}`, monto: aCapital, proveedor: inv.inversor, tc });
+      ids.push(t.id);
+    }
+    const ins = db.prepare(`INSERT INTO inversor_pagos (inversor_id, fecha, monto, aplicado_interes, aplicado_capital, transaccion_ids, cierra, notas)
+      VALUES (?, ?, ?, ?, ?, ?, 0, ?)`)
+      .run(inv.id, fecha, monto, aInteres, aCapital, ids.join(","), accion.notas || "");
+
+    const despues = estadoInversor(buscarInversor(inv.id));
+    if (despues.saldado) db.prepare("UPDATE inversores SET estado = 'PAGADO', deuda_actual = 0 WHERE id = ?").run(inv.id);
+    else db.prepare("UPDATE inversores SET deuda_actual = ? WHERE id = ?").run(despues.deuda, inv.id);
+
+    const cierre = despues.saldado
+      ? "🏁 Con esto queda saldado y cerrado."
+      : `📊 Capital pendiente: $${fmt(despues.capital_pendiente)}\n📈 Interés corrido: $${fmt(despues.interes_corrido)}\n💳 Deuda hoy: $${fmt(despues.deuda)} ${MON_INV}`;
+    return `✅ Pago parcial registrado [pago #${ins.lastInsertRowid}]\n👤 ${inv.inversor} [#${inv.id}]\n📅 ${fecha}\n📤 Pagado: $${fmt(monto)} ${MON_INV}\n   ↳ a intereses $${fmt(aInteres)} · a capital $${fmt(aCapital)}\n\n${cierre}`;
+  }
+
+  // VER UN INVERSOR CON SU HISTORIAL
+  if (accion.accion === "ver_inversor") {
+    const inv = buscarInversor(accion.id != null ? accion.id : accion.inversor);
+    if (!inv) return `❌ No encontré ese inversor.`;
+    const est = estadoInversor(inv);
+    const pagos = pagosDeInversor(inv.id);
+    const hist = pagos.length
+      ? pagos.map(p => `   [pago #${p.id}] ${p.fecha} · $${fmt(p.monto)} (int $${fmt(p.aplicado_interes)} · cap $${fmt(p.aplicado_capital)})${p.cierra ? " · cierre" : ""}`).join("\n")
+      : "   (sin devoluciones todavía)";
+    return `👤 *${inv.inversor}* [#${inv.id}] · ${inv.estado}\n📅 Ingreso: ${inv.fecha_ingreso}\n💰 Capital original: $${fmt(inv.capital)} ${MON_INV}\n📈 Tasa: ${(inv.tasa * 100).toFixed(1)}% anual\n\n*Devoluciones:*\n${hist}\n\n📊 Capital pendiente: $${fmt(est.capital_pendiente)}\n📈 Interés corrido: $${fmt(est.interes_corrido)}\n💳 Deuda hoy: $${fmt(est.deuda)} ${MON_INV}${inv.notas ? `\n\n📝 ${inv.notas}` : ""}`;
+  }
+
+  // DESHACER UN PAGO — borra el movimiento de caja y reabre si hacía falta
+  if (accion.accion === "deshacer_pago_inversor" || accion.accion === "borrar_pago_inversor") {
+    const pagoId = parseInt(accion.id, 10);
+    if (!pagoId) return `❌ Necesito el número del pago. Decí "ver inversor <nombre>" para verlos.`;
+    let pago;
+    try { pago = db.prepare("SELECT * FROM inversor_pagos WHERE id = ?").get(pagoId); } catch (e) { pago = null; }
+    if (!pago) return "❌ No encontré ese pago.";
+    const inv = db.prepare("SELECT * FROM inversores WHERE id = ?").get(pago.inversor_id);
+
+    const ids = String(pago.transaccion_ids || "").split(",").map(s => parseInt(s, 10)).filter(Boolean);
+    let borradas = 0;
+    for (const tid of ids) borradas += db.prepare("DELETE FROM transacciones WHERE id = ?").run(tid).changes;
+    db.prepare("DELETE FROM inversor_pagos WHERE id = ?").run(pagoId);
+
+    if (inv) {
+      const est = estadoInversor(inv);
+      db.prepare("UPDATE inversores SET estado = ?, deuda_actual = ? WHERE id = ?")
+        .run(est.saldado ? "PAGADO" : "ACTIVO", est.deuda, inv.id);
+      return `↩️ Pago #${pagoId} deshecho\n👤 ${inv.inversor} [#${inv.id}]\n📅 era del ${pago.fecha} por $${fmt(pago.monto)}\n🗑️ ${borradas} movimiento(s) de caja eliminados\n\n💳 Deuda ahora: $${fmt(est.deuda)} ${MON_INV}\n📌 Estado: ${est.saldado ? "PAGADO" : "ACTIVO"}`;
+    }
+    return `↩️ Pago #${pagoId} deshecho. ${borradas} movimiento(s) de caja eliminados.`;
+  }
+
+  // EDITAR INVERSOR — corrige la ficha y arrastra el ingreso de cash del alta
+  if (accion.accion === "editar_inversor" || accion.accion === "modificar_inversor") {
+    const inv = buscarInversor(accion.id != null ? accion.id : accion.inversor);
+    if (!inv) return `❌ No encontré ese inversor. Decí "ver inversores" para ver la lista con sus números.`;
+
+    const nombre = accion.nombre !== undefined && String(accion.nombre).trim() ? String(accion.nombre).trim() : null;
+    const fecha = accion.fecha || null;
+    const cap = accion.capital !== undefined && accion.capital !== "" && accion.capital !== null ? parseFloat(accion.capital) : null;
+    let tasa = accion.tasa !== undefined && accion.tasa !== "" && accion.tasa !== null ? parseFloat(accion.tasa) : null;
+    const notas = accion.notas !== undefined ? String(accion.notas) : null;
+
+    if (fecha && !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return "❌ La fecha tiene que ser YYYY-MM-DD.";
+    if (cap !== null && !(cap > 0)) return "❌ El capital tiene que ser mayor a cero.";
+    if (tasa !== null && (isNaN(tasa) || tasa < 0)) return "❌ Esa tasa no es válida.";
+    if (tasa !== null && tasa > 1) tasa = tasa / 100;   // "8" es 8%, no 800%
+    if (nombre === null && !fecha && cap === null && tasa === null && notas === null)
+      return "❌ No me dijiste qué cambiar. Podés corregir fecha, capital, tasa, nombre o notas.";
+
+    const pagos = pagosDeInversor(inv.id);
+    if (fecha && pagos.some(p => p.fecha < fecha))
+      return `❌ No puedo mover el ingreso al ${fecha}: ya hay devoluciones cargadas antes de esa fecha.\nDeshacé esos pagos primero con "deshacer pago #id".`;
+
+    const nuevoNombre = nombre || inv.inversor;
+    const nuevaFecha = fecha || inv.fecha_ingreso;
+    const nuevoCap = cap !== null ? cap : inv.capital;
+    const nuevaTasa = tasa !== null ? tasa : inv.tasa;
+
+    if (nombre && nombre.toLowerCase() !== inv.inversor.toLowerCase()) {
+      const choque = db.prepare("SELECT id FROM inversores WHERE LOWER(inversor) = LOWER(?) AND id != ?").get(nombre, inv.id);
+      if (choque) return `❌ Ya hay otro inversor llamado "${nombre}" (#${choque.id}). Elegí otro nombre.`;
+    }
+
+    const campos = { inversor: nuevoNombre, fecha_ingreso: nuevaFecha, capital: nuevoCap, tasa: nuevaTasa };
+    if (notas !== null) campos.notas = notas;
+    if (invTieneCol("inversores", "capital_kg") && (cap !== null || fecha) && typeof getPrecioReferencia === "function") {
+      const mag = await getPrecioReferencia(nuevaFecha);
+      campos.capital_kg = mag && mag.precio ? nuevoCap / mag.precio : 0;
+    }
+    const sets = Object.keys(campos).map(k => `${k} = ?`).join(", ");
+    db.prepare(`UPDATE inversores SET ${sets} WHERE id = ?`).run(...Object.values(campos), inv.id);
+
+    // El ingreso de cash del alta tiene que quedar igual que la ficha
+    const alta = db.prepare("SELECT * FROM transacciones WHERE fuente = 'inversor' AND concepto = 'INGRESO INVERSOR' AND LOWER(proveedor) = LOWER(?) ORDER BY id ASC LIMIT 1").get(inv.inversor);
+    if (alta) {
+      const ct = { fecha: nuevaFecha, ingreso: nuevoCap, proveedor: nuevoNombre, detalle: `Ingreso capital inversor ${nuevoNombre}` };
+      if (invTieneCol("transacciones", "ingreso_kg") && typeof getPrecioReferencia === "function") {
+        const mag = await getPrecioReferencia(nuevaFecha);
+        ct.precio_mag = mag && mag.precio ? mag.precio : null;
+        ct.semana_mag = mag ? mag.semana : null;
+        ct.ingreso_kg = ct.precio_mag ? nuevoCap / ct.precio_mag : 0;
+        ct.tc = ct.precio_mag || 0;
+      }
+      const s2 = Object.keys(ct).map(k => `${k} = ?`).join(", ");
+      db.prepare(`UPDATE transacciones SET ${s2} WHERE id = ?`).run(...Object.values(ct), alta.id);
+    }
+    // Si cambió el nombre, los movimientos viejos tienen que seguirlo
+    if (nuevoNombre !== inv.inversor) {
+      db.prepare("UPDATE transacciones SET proveedor = ? WHERE fuente = 'inversor' AND LOWER(proveedor) = LOWER(?)").run(nuevoNombre, inv.inversor);
+    }
+
+    const act = buscarInversor(inv.id);
+    const est = estadoInversor(act);
+    db.prepare("UPDATE inversores SET deuda_actual = ? WHERE id = ?").run(est.deuda, inv.id);
+
+    const cambios = [];
+    if (nombre) cambios.push(`nombre: ${inv.inversor} → ${nuevoNombre}`);
+    if (fecha) cambios.push(`fecha de ingreso: ${inv.fecha_ingreso} → ${nuevaFecha}`);
+    if (cap !== null) cambios.push(`capital: $${fmt(inv.capital)} → $${fmt(nuevoCap)}`);
+    if (tasa !== null) cambios.push(`tasa: ${(inv.tasa * 100).toFixed(1)}% → ${(nuevaTasa * 100).toFixed(1)}%`);
+    if (notas !== null) cambios.push("notas actualizadas");
+
+    return `✅ Inversor corregido\n👤 ${nuevoNombre} [#${inv.id}]\n\n${cambios.map(c => "• " + c).join("\n")}\n\n${alta ? "📥 El ingreso de cash en el flujo quedó corregido igual.\n" : "⚠️ No encontré el ingreso de cash del alta para corregir.\n"}💳 Deuda hoy: $${fmt(est.deuda)} ${MON_INV}`;
+  }
+
+  // BORRAR INVERSOR — saca la ficha y todos los movimientos que generó
+  if (accion.accion === "borrar_inversor" || accion.accion === "eliminar_inversor") {
+    const inv = buscarInversor(accion.id != null ? accion.id : accion.inversor);
+    if (!inv) return `❌ No encontré ese inversor. Decí "ver inversores" para ver la lista con sus números.`;
+    const homonimos = db.prepare("SELECT COUNT(*) n FROM inversores WHERE LOWER(inversor) = LOWER(?)").get(inv.inversor).n;
+    if (homonimos > 1)
+      return `⚠️ Hay ${homonimos} inversores con el nombre "${inv.inversor}" y los movimientos de caja se identifican por nombre, así que no puedo borrar uno sin tocar los del otro.\nRenombrá uno con "editar inversor" y después borralo.`;
+
+    const movs = movimientosInversor(inv.inversor);
+    const totalIn = movs.reduce((s, t) => s + (t.ingreso || 0), 0);
+    const totalOut = movs.reduce((s, t) => s + (t.egreso || 0), 0);
+    db.prepare("DELETE FROM transacciones WHERE fuente = 'inversor' AND LOWER(proveedor) = LOWER(?)").run(inv.inversor);
+    try { db.prepare("DELETE FROM inversor_pagos WHERE inversor_id = ?").run(inv.id); } catch (e) {}
+    db.prepare("DELETE FROM inversores WHERE id = ?").run(inv.id);
+
+    return `🗑️ Inversor eliminado\n👤 ${inv.inversor} [#${inv.id}]\n📅 Ingreso: ${inv.fecha_ingreso}\n💰 Capital: $${fmt(inv.capital)} ${MON_INV}\n\n🧹 Se borraron ${movs.length} movimiento(s) de caja:\n   • ingresos $${fmt(totalIn)}\n   • egresos $${fmt(totalOut)}\n\nEl flujo de caja queda como si nunca se hubiera cargado.`;
   }
 
   // BORRAR TRANSACCIÓN (borrado real)
@@ -2776,8 +3059,9 @@ async function ejecutarAccion(accion) {
     const inversores = getInversoresActivos();
     if (!inversores.length) return "📋 No hay inversores activos.";
     const lineas = inversores.map(i => {
-      const deuda = calcularDeudaInversor(i);
-      return `👤 ${i.inversor}\n   Capital: $${fmt(i.capital)} · Tasa: ${(i.tasa * 100).toFixed(1)}%\n   Deuda actual: $${fmt(deuda)} ARS`;
+      const e = estadoInversor(i);
+      const dev = e.devuelto > 0 ? `\n   Devuelto: ${fmt(e.devuelto)} · capital pendiente: ${fmt(e.capital_pendiente)}` : "";
+      return `👤 ${i.inversor} [#${i.id}]\n   Capital: ${fmt(i.capital)} · Tasa: ${(i.tasa * 100).toFixed(1)}% · desde ${i.fecha_ingreso}${dev}\n   Deuda actual: ${fmt(e.deuda)} ARS`;
     }).join("\n\n");
     const totalDeuda = inversores.reduce((s, i) => s + calcularDeudaInversor(i), 0);
     return `👥 *Inversores activos:*\n\n${lineas}\n\n💳 Deuda total: $${fmt(totalDeuda)} ARS`;
@@ -3652,7 +3936,10 @@ app.post("/api/importar", (req, res) => {
 app.get("/api/transacciones", (req, res) => {
   const limite = parseInt(req.query.limite) || 100;
   const rows = db.prepare("SELECT * FROM transacciones ORDER BY fecha DESC, created_at DESC LIMIT ?").all(limite);
-  res.json(rows);
+  // "futuro" marca lo que todavía no venció, para que el tablero lo pinte
+  // distinto. El día que llega la fecha deja de serlo solo, sin tocar nada.
+  const hoyISO = new Date().toISOString().slice(0, 10);
+  res.json(rows.map(r => ({ ...r, futuro: String(r.fecha || "") > hoyISO })));
 });
 
 app.get("/api/cc_movimientos", (req, res) => {
@@ -4552,7 +4839,8 @@ app.get("/api/proyeccion", (req, res) => {
   const meses = parseInt(req.query.meses) || 12;
   // Caja inicial: saldo real desde el ciclo 25/26
   const desde = parseCiclo('25/26', 'productivo').fecha_desde;
-  const c = db.prepare("SELECT COALESCE(SUM(ingreso_kg),0) ing, COALESCE(SUM(egreso_kg),0) egr FROM transacciones WHERE fecha >= ?").get(desde);
+  const hoyISO = new Date().toISOString().slice(0, 10);
+  const c = db.prepare("SELECT COALESCE(SUM(ingreso_kg),0) ing, COALESCE(SUM(egreso_kg),0) egr FROM transacciones WHERE fecha >= ? AND fecha <= ?").get(desde, hoyISO);
   let saldo = Math.round((c.ing - c.egr) * 100) / 100;
 
   // Perfil de gasto POR MES del ciclo 25/26 (no un promedio plano): cada mes calendario
@@ -4582,6 +4870,20 @@ app.get("/api/proyeccion", (req, res) => {
     const invs = db.prepare("SELECT * FROM inversores WHERE estado='ACTIVO' AND fecha_vencimiento LIKE ?").all(like);
     const invVenc = Math.round(invs.reduce((s, inv) => s + calcularDeudaInversor(inv), 0) * 100) / 100;
 
+    // Movimientos ya cargados con fecha en ese mes futuro (ventas a plazo, pagos
+    // diferidos). Antes caían enteros en la caja de hoy; ahora caen en su mes.
+    const movFut = db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN ingreso_kg > 0 THEN ingreso_kg
+                          WHEN ingreso > 0 AND precio_mag > 0 THEN ingreso / precio_mag
+                          ELSE 0 END), 0) ing,
+        COALESCE(SUM(CASE WHEN egreso_kg > 0 THEN egreso_kg
+                          WHEN egreso > 0 AND precio_mag > 0 THEN egreso / precio_mag
+                          ELSE 0 END), 0) egr
+      FROM transacciones WHERE fecha LIKE ? AND fecha > ?`).get(like, hoyISO);
+    const movIn = Math.round((movFut.ing || 0) * 100) / 100;
+    const movOut = Math.round((movFut.egr || 0) * 100) / 100;
+
     const aj = ajustes[mes] || {};
     // Gasto estimado = ajuste manual, si no el gasto de ESE mes calendario en 25/26, si no el promedio
     const baseMes = (perfilMesCal[mmCal] != null) ? Math.round(perfilMesCal[mmCal] * 100) / 100 : promedioEgreso;
@@ -4589,14 +4891,14 @@ app.get("/api/proyeccion", (req, res) => {
     const ingresoEst = (aj.ingreso_estimado != null) ? aj.ingreso_estimado : 0;
 
     const saldoInicial = saldo;
-    const totalIn = ingresoEst + chR;
-    const totalOut = egresoEst + chE + invVenc;
+    const totalIn = ingresoEst + chR + movIn;
+    const totalOut = egresoEst + chE + invVenc + movOut;
     saldo = Math.round((saldoInicial + totalIn - totalOut) * 100) / 100;
 
     proyeccion.push({
       mes, saldo_inicial: saldoInicial,
-      ingreso_estimado: ingresoEst, cheques_recibir: chR,
-      egreso_estimado: egresoEst, cheques_pagar: chE, inversores: invVenc,
+      ingreso_estimado: ingresoEst, cheques_recibir: chR, movimientos_cobrar: movIn,
+      egreso_estimado: egresoEst, cheques_pagar: chE, inversores: invVenc, movimientos_pagar: movOut,
       saldo_final: saldo, editado: !!ajustes[mes], base_mes: baseMes
     });
   }
@@ -4845,6 +5147,8 @@ function getPatrimonioActual() {
   try { mag = (getPrecioReferenciaSync(new Date().toISOString().slice(0, 10)) || {}).precio || 0; } catch (e) {}
   const num = v => Number.isFinite(+v) ? +v : 0;
   const aKg = ars => mag > 0 ? Math.round((num(ars) / mag) * 100) / 100 : 0;
+  // La caja corta en hoy: lo cargado con fecha futura todavía no pasó por el banco.
+  const hoyISO = new Date().toISOString().slice(0, 10);
 
   // Caja: saldo acumulado desde el ciclo 25/26, ya en kg movimiento a movimiento.
   const desde = parseCiclo('25/26', 'productivo').fecha_desde;
@@ -4862,9 +5166,23 @@ function getPatrimonioActual() {
       COALESCE(SUM(CASE WHEN ingreso > 0 AND ingreso_kg = 0 AND COALESCE(precio_mag,0) = 0 THEN 1
                         WHEN egreso  > 0 AND egreso_kg  = 0 AND COALESCE(precio_mag,0) = 0 THEN 1
                         ELSE 0 END), 0) sin_kg
-    FROM transacciones WHERE fecha >= ?`).get(desde);
+    FROM transacciones WHERE fecha >= ? AND fecha <= ?`).get(desde, hoyISO);
   const caja = Math.round((c.ing - c.egr) * 100) / 100;
   const movimientos_sin_kg = c.sin_kg || 0;
+
+  // Lo cargado que todavía no venció. No es caja, pero es real: entra al
+  // patrimonio aparte, igual que un cheque pendiente.
+  const fut = db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN ingreso_kg > 0 THEN ingreso_kg
+                          WHEN ingreso > 0 AND precio_mag > 0 THEN ingreso / precio_mag
+                          ELSE 0 END), 0) ing,
+        COALESCE(SUM(CASE WHEN egreso_kg > 0 THEN egreso_kg
+                          WHEN egreso > 0 AND precio_mag > 0 THEN egreso / precio_mag
+                          ELSE 0 END), 0) egr
+      FROM transacciones WHERE fecha > ?`).get(hoyISO);
+  const por_cobrar = Math.round((fut.ing || 0) * 100) / 100;
+  const por_pagar = Math.round((fut.egr || 0) * 100) / 100;
 
   // Fondo de reposición: amortizaciones resguardadas.
   const f = db.prepare("SELECT COALESCE(SUM(monto),0) fk FROM amortizaciones").get();
@@ -4895,12 +5213,13 @@ function getPatrimonioActual() {
   const deudaInvArs = getInversoresActivos().reduce((s, i) => s + calcularDeudaInversor(i), 0);
   const deuda_inversores = aKg(deudaInvArs);
 
-  const activos = Math.round(num(caja + fondo + ganado + bienes + stock) * 100) / 100;
-  const pasivos = Math.round(num(deuda_cheques + deuda_cc + deuda_inversores) * 100) / 100;
+  const activos = Math.round(num(caja + por_cobrar + fondo + ganado + bienes + stock) * 100) / 100;
+  const pasivos = Math.round(num(deuda_cheques + deuda_cc + deuda_inversores + por_pagar) * 100) / 100;
   const total = Math.round(num(activos - pasivos) * 100) / 100;
 
   return {
-    caja: num(caja), fondo: num(fondo), ganado: num(ganado),
+    caja: num(caja), por_cobrar: num(por_cobrar), por_pagar: num(por_pagar),
+    fondo: num(fondo), ganado: num(ganado),
     bienes: num(bienes), stock: num(stock),
     deuda_cheques: num(deuda_cheques), deuda_cc: num(deuda_cc),
     deuda_inversores: num(deuda_inversores),

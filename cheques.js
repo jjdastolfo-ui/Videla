@@ -94,6 +94,10 @@ function ctxDe(ctx = {}) {
     concepto_venta: ctx.concepto_venta || "VENTA GANADO",
     concepto_pago_cc: ctx.concepto_pago_cc || "PAGO CUENTA CORRIENTE",
     // Sólo en VIDELA: el precio MAG de la semana, para el gemelo en kg.
+    // El anfitrión dice si lleva kg o no. Si no dice nada, se mira el esquema,
+    // pero una columna suelta de un build viejo no alcanza para dar por hecho
+    // que el sistema trabaja en kilos: por eso conviene que lo diga.
+    lleva_kg: ctx.lleva_kg === undefined || ctx.lleva_kg === null ? null : !!ctx.lleva_kg,
     precio_mag: ctx.precio_mag > 0 ? Number(ctx.precio_mag) : null,
     semana_mag: ctx.semana_mag || null
   };
@@ -117,18 +121,24 @@ function tieneCol(db, tabla, col) {
   }
   return m.get(tabla).has(col);
 }
-/** ¿Este sistema lleva los montos también en kg de carne? */
-const llevaKg = db => tieneCol(db, "transacciones", "ingreso_kg");
+/** ¿Este sistema lleva los montos también en kg de carne?
+ *  Lo dice el anfitrión; sólo si se calla se deduce del esquema. */
+function llevaKg(db, c) {
+  if (c && c.lleva_kg !== null && c.lleva_kg !== undefined) return c.lleva_kg;
+  return tieneCol(db, "transacciones", "ingreso_kg");
+}
 
-/** Si lleva kg y no nos pasaron el precio, no se escribe nada. */
+/** Si lleva kg y no nos pasaron el precio, no se escribe nada.
+ *  Vale sólo donde se escribe en el flujo de caja: cobrar y endosar. Recibir un
+ *  cheque en cartera no mueve plata, así que ahí el precio no hace falta. */
 function faltaPrecio(db, ctx) {
-  if (!llevaKg(db) || ctx.precio_mag > 0) return null;
+  if (!llevaKg(db, ctx) || ctx.precio_mag > 0) return null;
   return "Este sistema lleva los montos en kg de carne y no tengo el precio MAG de la semana. Sin eso, el movimiento quedaría en 0 kg y los informes en kilos saldrían mal.";
 }
 
 function insertarTransaccion(db, t) {
   const ing = t.ingreso || 0, egr = t.egreso || 0;
-  if (llevaKg(db)) {
+  if (llevaKg(db, t)) {
     const p = t.precio_mag;
     const r = db.prepare(`INSERT INTO transacciones
       (fecha, concepto, detalle, ingreso, egreso, ingreso_kg, egreso_kg, precio_mag, semana_mag, proveedor, es_cc, tc, fuente)
@@ -188,8 +198,8 @@ function recibir(db, datos = {}, ctx = {}) {
   const c = ctxDe(ctx);
   const monto = num(datos.monto);
   if (!monto || monto <= 0) return { ok: false, error: "Falta el monto del cheque." };
-  const sinPrecio = faltaPrecio(db, c);
-  if (sinPrecio) return { ok: false, error: sinPrecio };
+  // Acá NO se pide el precio MAG: el cheque entra a cartera y no escribe nada
+  // en el flujo. Los kg se reconocen cuando se cobra o se endosa.
 
   const fecha = datos.fecha_recepcion || datos.fecha || hoyISO();
   const numero = datos.numero ? String(datos.numero).trim() : null;
@@ -272,7 +282,7 @@ function cobrar(db, ref, datos = {}, ctx = {}) {
   const idIngreso = insertarTransaccion(db, {
     fecha, concepto, detalle, ingreso: cheque.monto, egreso: 0,
     proveedor: quien, fuente: c.fuente,
-    precio_mag: c.precio_mag, semana_mag: c.semana_mag
+    precio_mag: c.precio_mag, semana_mag: c.semana_mag, lleva_kg: c.lleva_kg
   });
 
   db.prepare(`UPDATE cheques SET estado='COBRADO', fecha_acreditacion=?,
@@ -325,7 +335,7 @@ function endosar(db, ref, datos = {}, ctx = {}) {
     fecha, concepto: conceptoCobro,
     detalle: `Cobro de ${refCheque}${quien ? ` de ${quien}` : ""} · endosado a ${a}`,
     ingreso: cheque.monto, egreso: 0, proveedor: quien, fuente: c.fuente,
-    precio_mag: c.precio_mag, semana_mag: c.semana_mag
+    precio_mag: c.precio_mag, semana_mag: c.semana_mag, lleva_kg: c.lleva_kg
   });
 
   // Pata 2: el pago. Mismo monto, misma fecha: la caja queda igual.
@@ -333,7 +343,7 @@ function endosar(db, ref, datos = {}, ctx = {}) {
     fecha, concepto: conceptoPago,
     detalle: `Pago a ${a} con ${refCheque}${esCC ? " (cuenta corriente)" : ""}`,
     ingreso: 0, egreso: cheque.monto, proveedor: a, fuente: c.fuente,
-    precio_mag: c.precio_mag, semana_mag: c.semana_mag
+    precio_mag: c.precio_mag, semana_mag: c.semana_mag, lleva_kg: c.lleva_kg
   });
 
   // Y si era cuenta corriente, se descuenta la deuda.
