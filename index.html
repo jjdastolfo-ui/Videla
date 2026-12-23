@@ -545,6 +545,21 @@ main{background:var(--paper);display:flex;flex-direction:column;overflow:hidden}
   .mnav.on .mnav-ic{ transform:translateY(-1px); }
   .mnav-more{ position:relative; }
 }
+
+/* ── MOVIMIENTOS CON FECHA FUTURA ──────────────────────────────────────────
+   Cargados pero todavía no cobrados ni pagados. No suman a la caja de hoy.
+   Se ven en rojo hasta el día de su fecha; después quedan como cualquier otro. */
+.data-table tr.mov-futuro td{background:rgba(220,38,38,.045);color:#b91c1c}
+.data-table tr.mov-futuro td:first-child{box-shadow:inset 3px 0 0 #dc2626;font-weight:700}
+.data-table tr.mov-futuro .pos,.data-table tr.mov-futuro .neg{color:#dc2626;font-style:italic}
+.d3-tx-table tr.mov-futuro td{background:rgba(220,38,38,.05)!important;color:#b91c1c}
+.d3-tx-table tr.mov-futuro td:first-child{border-left:3px solid #dc2626!important}
+.pill-futuro{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:999px;
+  background:#dc2626;color:#fff;font-size:9px;font-weight:700;letter-spacing:.04em;
+  vertical-align:middle;text-transform:uppercase;font-family:'Archivo',sans-serif}
+@media (prefers-color-scheme: dark){
+  .data-table tr.mov-futuro td,.d3-tx-table tr.mov-futuro td{color:#fca5a5}
+}
 </style>
 </head>
 <body>
@@ -1247,7 +1262,7 @@ function renderDashboard(area) {
             const borderL = esIngreso ? '3px solid rgba(90,125,58,.3)' : '3px solid rgba(166,58,46,.2)';
             const valorKg = esIngreso ? (t.ingreso_kg||0) : (t.egreso_kg||0);
             const valorArs = esIngreso ? (t.ingreso||0) : (t.egreso||0);
-            return `<tr style="background:${rowBg}">
+            return `<tr class="${esFuturo(t)?'mov-futuro':''}" style="background:${rowBg}">
               <td style="font-family:'JetBrains Mono',monospace;color:var(--muted2);white-space:nowrap;font-size:11px;border-left:${borderL};padding-left:10px">${t.fecha}</td>
               <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500">${t.detalle||t.concepto}</td>
               <td><span class="d3-tag ${esIngreso?'green':''}">${t.concepto}</span></td>
@@ -1264,6 +1279,22 @@ function renderDashboard(area) {
     </div>
   </div>`;
   cargarPatrimonio();
+}
+
+// La caja y el flujo son dos números distintos: el flujo dice cuándo pasó el
+// movimiento, la caja cuándo se mueve la plata. El servidor manda los dos; si
+// todavía no los manda, las dos tarjetas muestran el de siempre.
+function filaCaja(lbl, val, signo, fuerte) {
+  const v = parseFloat(val || 0);
+  return `<tr>
+    <td style="padding:5px 0;color:${fuerte?'var(--ink)':'var(--muted2)'};font-weight:${fuerte?700:400}">${lbl}</td>
+    <td style="padding:5px 8px;text-align:right;color:var(--muted2);width:18px">${signo}</td>
+    <td style="padding:5px 0;text-align:right;font-weight:700;color:${fuerte?'var(--green)':'var(--ink)'}">${fmt2(v)}</td>
+  </tr>`;
+}
+function toggleCajaDetalle() {
+  const d = document.getElementById('cajaDetalle');
+  if (d) d.style.display = d.style.display === 'none' ? 'block' : 'none';
 }
 
 async function cargarPatrimonio(){
@@ -1283,6 +1314,10 @@ async function cargarPatrimonio(){
     const serie=hist.map(h=>({label:h.ciclo||h.fecha, total:parseFloat(h.total||0), snap:true}));
     serie.push({label:'Hoy', total:parseFloat(a.total||0), snap:false});
     const chart=_svgLineaPatrimonio(serie);
+    // Dos lecturas del mismo dinero. Si el servidor es viejo, caen al valor único.
+    const det = a.caja_detalle || { flujo: a.caja, cuentas_corrientes: 0, cheques_a_pagar: 0, fondo_reposicion: 0, caja: a.caja };
+    const cajaFlujo = (a.caja_flujo !== undefined) ? a.caja_flujo : a.caja;
+    const cajaHoy = (a.caja_real !== undefined) ? a.caja_real : a.caja;
     const chip=(lbl,val,col)=>`<div style="background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:8px 12px;flex:1;min-width:110px">
       <div style="font-size:9px;font-weight:700;color:var(--muted2);text-transform:uppercase;letter-spacing:.08em">${lbl}</div>
       <div style="font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:700;color:${col}">${fmtKg(val)}</div></div>`;
@@ -1296,9 +1331,38 @@ async function cargarPatrimonio(){
       </div>
       <div style="font-family:'Fraunces',serif;font-style:italic;font-size:30px;font-weight:300;color:var(--blue);line-height:1;margin-bottom:2px">${fmtKg(a.total)}</div>
       <div style="font-size:11px;color:var(--muted2);font-family:'JetBrains Mono',monospace;margin-bottom:14px">patrimonio neto hoy · activos ${fmtKg(a.activos)} − deudas ${fmtKg(a.pasivos)}${a.ars&&a.ars.total?` · ${fmt(a.ars.total)} ARS`:``}</div>
+
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+        <div onclick="toggleCajaDetalle()" title="Tocá para ver cómo se compone"
+             style="flex:1;min-width:150px;background:rgba(26,122,74,.05);border:1px solid rgba(26,122,74,.22);border-radius:12px;padding:12px 14px;cursor:pointer">
+          <div style="font-size:9px;font-weight:700;color:var(--muted2);text-transform:uppercase;letter-spacing:.08em">Caja hoy <span style="color:var(--muted2);font-weight:400">▾</span></div>
+          <div style="font-family:'JetBrains Mono',monospace;font-size:20px;font-weight:700;color:var(--green);line-height:1.3">${fmt2(cajaHoy)}</div>
+          <div style="font-size:10px;color:var(--muted2)">plata disponible de verdad</div>
+        </div>
+        <div style="flex:1;min-width:150px;background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:12px 14px">
+          <div style="font-size:9px;font-weight:700;color:var(--muted2);text-transform:uppercase;letter-spacing:.08em">Saldo de flujo</div>
+          <div style="font-family:'JetBrains Mono',monospace;font-size:20px;font-weight:700;color:${cajaFlujo>=0?'var(--ink)':'var(--red)'};line-height:1.3">${fmt2(cajaFlujo)}</div>
+          <div style="font-size:10px;color:var(--muted2)">movimientos registrados hasta hoy</div>
+        </div>
+      </div>
+      <div id="cajaDetalle" style="display:none;background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px">
+        <div style="font-size:10px;color:var(--muted2);line-height:1.5;margin-bottom:10px">
+          El <b>flujo</b> marca cuándo pasó el movimiento: una compra con cheque a 60 días baja el flujo hoy.
+          La <b>caja</b> marca cuándo se mueve la plata, que en ese caso sale recién el día que el cheque se debita.
+          Por eso la caja vuelve a sumar lo que todavía no salió.
+        </div>
+        <table style="width:100%;border-collapse:collapse;font-family:'JetBrains Mono',monospace;font-size:12px">
+          ${filaCaja('Saldo de flujo', det.flujo, '')}
+          ${filaCaja('Cuentas corrientes', det.cuentas_corrientes, '+')}
+          ${filaCaja('Cheques a pagar', det.cheques_a_pagar, '+')}
+          ${filaCaja('Fondo de reposición', det.fondo_reposicion, '+')}
+          <tr><td colspan="3" style="border-top:1px solid var(--line);padding-top:0"></td></tr>
+          ${filaCaja('Caja hoy', det.caja, '=', true)}
+        </table>
+      </div>
       <div style="font-size:9px;font-weight:700;color:var(--muted2);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px">Activos</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
-        ${chip('Caja (flujo)',a.caja,a.caja>=0?'var(--green)':'var(--red)')}
+        ${chip('Caja (flujo)',cajaFlujo,cajaFlujo>=0?'var(--green)':'var(--red)')}
         ${chip('Fondo repos.',a.fondo,'var(--gold)')}
         ${chip('Ganado',a.ganado,'var(--ink)')}
         ${chip('Bienes',a.bienes,'var(--ink)')}
@@ -1348,6 +1412,12 @@ async function capturarPatrimonio(){
   cargarPatrimonio();
 }
 
+// Un movimiento con fecha posterior a hoy todavía no pasó por el banco.
+// El servidor ya lo marca; se recalcula igual para que el tablero no dependa
+// de que el server esté actualizado.
+const HOY_ISO = new Date().toISOString().slice(0, 10);
+const esFuturo = t => (t && t.futuro !== undefined) ? !!t.futuro : String((t && t.fecha) || '') > HOY_ISO;
+
 function renderMovimientos(area) {
   const txs = data.transacciones.slice(0, 100);
   // Totales para header
@@ -1370,8 +1440,8 @@ function renderMovimientos(area) {
           ${txs.map(t => {
             const esIng = parseFloat(t.ingreso||0) > 0;
             const monto = esIng ? parseFloat(t.ingreso) : parseFloat(t.egreso||0);
-            return `<tr>
-              <td style="font-family:'JetBrains Mono',monospace;font-size:11px;white-space:nowrap">${t.fecha||'—'}</td>
+            return `<tr class="${esFuturo(t)?'mov-futuro':''}">
+              <td style="font-family:'JetBrains Mono',monospace;font-size:11px;white-space:nowrap">${t.fecha||'—'}${esFuturo(t)?' <span class="pill-futuro">pendiente</span>':''}</td>
               <td><span class="tag ${esIng?'green':'red'}">${t.concepto||'—'}</span></td>
               <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${t.detalle||'—'}</td>
               <td style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${t.proveedor||'—'}</td>

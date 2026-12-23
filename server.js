@@ -5213,12 +5213,32 @@ function getPatrimonioActual() {
   const deudaInvArs = getInversoresActivos().reduce((s, i) => s + calcularDeudaInversor(i), 0);
   const deuda_inversores = aKg(deudaInvArs);
 
+
+  // ── FLUJO Y CAJA ───────────────────────────────────────────────────────────
+  // El flujo marca cuándo pasó el movimiento; la caja, cuándo se mueve la plata.
+  // Una compra con cheque a 60 días baja el flujo hoy y la caja recién el día
+  // que el cheque se debita. La caja vuelve a sumar lo que todavía no salió.
+  //
+  // Esto es solo para mostrar: el patrimonio no lo usa. Ahí la cuenta corriente
+  // y los cheques ya figuran como pasivos, y sumarlos de nuevo acá sería
+  // contarlos dos veces.
+  const caja_flujo = num(caja);
+  const caja_real = Math.round(num(caja_flujo + deuda_cc + deuda_cheques + fondo) * 100) / 100;
+  const caja_detalle = {
+    flujo: caja_flujo,
+    cuentas_corrientes: num(deuda_cc),
+    cheques_a_pagar: num(deuda_cheques),
+    fondo_reposicion: num(fondo),
+    caja: caja_real
+  };
+
   const activos = Math.round(num(caja + por_cobrar + fondo + ganado + bienes + stock) * 100) / 100;
   const pasivos = Math.round(num(deuda_cheques + deuda_cc + deuda_inversores + por_pagar) * 100) / 100;
   const total = Math.round(num(activos - pasivos) * 100) / 100;
 
   return {
-    caja: num(caja), por_cobrar: num(por_cobrar), por_pagar: num(por_pagar),
+    caja: num(caja), caja_flujo, caja_real, caja_detalle,
+    por_cobrar: num(por_cobrar), por_pagar: num(por_pagar),
     fondo: num(fondo), ganado: num(ganado),
     bienes: num(bienes), stock: num(stock),
     deuda_cheques: num(deuda_cheques), deuda_cc: num(deuda_cc),
