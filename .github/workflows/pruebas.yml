@@ -1,0 +1,21 @@
+# Corre las pruebas en cada push, incluso cuando los archivos se suben a mano
+# desde el navegador. Si algo se rompe, el commit queda con una cruz roja en
+# GitHub y llega un mail — antes de que Railway lo deploye a producción.
+name: pruebas
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-audit --no-fund
+      - run: npm test

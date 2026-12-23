@@ -4,7 +4,8 @@
   "description": "VIDELA — Sistema financiero ganadero de Cabaña Amakaik (kg carne INMAG)",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node pruebas/todo.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.39.0",

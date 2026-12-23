@@ -1,0 +1,16 @@
+# Dependencias: se instalan con npm install, no se suben.
+node_modules/
+
+# Bases de datos: los datos de verdad viven en el volumen de Railway.
+*.db
+*.db-journal
+*.db-wal
+data/
+
+# Secretos: las claves van en las variables de entorno de Railway.
+.env
+.env.*
+
+# Ruido del sistema
+.DS_Store
+npm-debug.log*
