@@ -17,6 +17,10 @@ let cheques = null;
 try { cheques = require("./cheques.js"); }
 catch (e) { console.log("⚠️  cheques.js no disponible:", e.message); }
 
+let promptBot = null;
+try { promptBot = require("./prompt.js"); }
+catch (e) { console.log("⚠️  prompt.js no disponible:", e.message); }
+
 let eventos = null;
 try { eventos = require("./eventos.js"); }
 catch (e) { console.log("⚠️  eventos.js no disponible:", e.message); }
@@ -2276,97 +2280,7 @@ ${eventos && eventos.ACCIONES ? eventos.ACCIONES : ""}
 {"accion":"nuevo_inversor","inversor":"nombre","capital":0,"tasa":0.08,"notas":""}
 {"accion":"pago_inversor","inversor":"nombre","fecha":"YYYY-MM-DD"}
 // nuevo_inversor: el capital ENTRA como ingreso de cash automáticamente. pago_inversor: SALE el cash (capital + intereses acumulados) y cierra al inversor.
-{"accion":"pago_parcial_inversor","inversor":"nombre","monto":0,"fecha":"YYYY-MM-DD","notas":""}
-{"accion":"ver_inversor","inversor":"nombre"}
-{"accion":"editar_inversor","id":0,"fecha":"YYYY-MM-DD","capital":0,"tasa":0.08,"nombre":"","notas":""}
-{"accion":"borrar_inversor","id":0}
-{"accion":"deshacer_pago_inversor","id":0}
-// pago_parcial_inversor: devolución A CUENTA. Cancela primero el interés corrido y después capital, y el inversor queda ABIERTO hasta llegar a cero. Ej: "le devolví 5000 a Pablo" → pago_parcial_inversor. Usar pago_inversor SOLO cuando cancela todo y se cierra ("le pagué todo a Pablo", "cerramos con Pablo").
-// editar_inversor: corrige una ficha mal cargada. Mandá SOLO los campos que cambian. Identificalo por "id" (el número que muestra ver_inversores) o por "inversor":"nombre". Corregir la fecha es lo más común porque los intereses se cuentan desde ahí, y la corrección arrastra también el ingreso de cash en el flujo.
-// borrar_inversor: borra la ficha Y todos los movimientos de caja que generó. Es para cuando el alta fue un error. Si el inversor cobró y se fue, eso es pago_inversor, no borrar.
-// deshacer_pago_inversor: vuelve atrás una devolución ya cargada. El "id" es el número de pago que muestra ver_inversor.
-{"accion":"borrar_transaccion","id":0}
-{"accion":"editar_transaccion","id":0,"concepto":"","detalle":"","egreso":0,"ingreso":0,"proveedor":"","fecha":"YYYY-MM-DD"}
-{"accion":"ver_ultimos"}
-{"accion":"ver_cuentas"}
-{"accion":"ver_cc_detalle","proveedor":"nombre"}
-{"accion":"nuevo_laboreo","lote":"NOMBRE LOTE","tipo":"PRADERA o VERDEO","descripcion":"","ciclo":"25/26","notas":""}
-{"accion":"agregar_item_laboreo","laboreo_id":0,"categoria":"INSUMO o SERVICIO","descripcion":"nombre","cantidad":0,"unidad":"ha o kg o lt","precio_unitario":0}
-{"accion":"ver_laboreos","lote":"","ciclo":""}
-{"accion":"ver_laboreo","id":0}
-{"accion":"ejecutar_laboreo","id":0}
-{"accion":"ver_cheques"}
-{"accion":"ver_inversores"}
-{"accion":"registrar_dividendo","socio":"PABLO MASNATTA o JONATAN D ASTOLFO","monto":0,"fecha":"YYYY-MM-DD","notas":""}
-{"accion":"ver_dividendos"}
-{"accion":"resumen_mes"}
-{"accion":"resumen_periodo","fecha_desde":"YYYY-MM-DD","fecha_hasta":"YYYY-MM-DD"}
-{"accion":"ver_por_fecha","fecha":"YYYY-MM-DD"}
-{"accion":"informe_ciclo","ciclo":"25/26","tipo":"productivo"}
-{"accion":"set_presupuesto","ciclo":"25/26","concepto":"CATEGORIA","monto_anual":0}
-{"accion":"ver_presupuestos","ciclo":"25/26"}
-{"accion":"informe_mensual","anio":2026,"mes":3}
-{"accion":"informe_pdf","ciclo":"25/26","tipo":"productivo"}
-{"accion":"informe_mensual_pdf","anio":2026,"mes":3}
-{"accion":"backup","tipo":"transacciones"}
-// TIPOS DE INFORME: "productivo" = ciclo ganadero MARZO→FEBRERO (default). "contable" = ciclo CONTABLE 1/JULIO→30/JUNIO. Si el usuario pide "informe" o "informe productivo" → tipo:"productivo". Si pide "informe contable" → tipo:"contable". El ciclo "25/26" significa jul2025→jun2026 para contable, o mar2025→feb2026 para productivo.
-{"accion":"backup","tipo":"completo"}
-{"accion":"texto","mensaje":"respuesta en texto"}
-
-CICLOS GANADEROS:
-- El ciclo va de MARZO a FEBRERO del año siguiente
-- "ciclo 25/26" = marzo 2025 → febrero 2026
-- "ciclo 26/27" = marzo 2026 → febrero 2027
-- Si piden "informe anual" sin especificar → usar ciclo actual
-- "presupuesto nafta 500" → set_presupuesto con ciclo actual y la categoría correcta
-- "informe pdf", "pdf anual", "generar informe anual" → usar informe_pdf con el ciclo correspondiente
-- "informe pdf marzo", "pdf de marzo", "informe mensual pdf" → usar informe_mensual_pdf con mes y año
-- "backup", "respaldo", "descargar datos" → usar backup tipo transacciones
-- "backup completo", "respaldo total" → usar backup tipo completo
-
-VOCABULARIO DEL USUARIO — mapeo de palabras que usa → categoría correcta:
-NAFTA/NARFA → COMBUSTIBLE CAMPO
-GASOIL CAMPO/NAFTA CAMPO → COMBUSTIBLE CAMPO
-GASOIL/GASOIL CAMIONETA/CAMIONETA GASOIL/GSAOIL CAMIONETA → COMBUSTIBLE VIATICOS
-COMBUSTIBLE CAMIONETA/COMBUSTIBE CAMPO → según contexto: campo=COMBUSTIBLE CAMPO, camioneta/viaticos=COMBUSTIBLE VIATICOS
-VIATICOS/GASOIL VIATICOS/PEAJES/COMIDA VIAJE → COMBUSTIBLE VIATICOS
-PROVISTA/COMIDA/COMIDA EDUARDO/VERDULERIA/SUPERMERCADO/EL DORADO/GARRAFA → PROVISTA
-GIRO EDUARDO/PAGO EDUARDO/SUELDO EDUARDO/TRANSFERENCIA EDUARDO/TRASNFERENIA EDUARDO/RECARGAS CELULAR/RECARGAS EDUARDO/ENCARGUE COSAS EDUARDO/NAFTA CAMPO (cuando va a Eduardo)/ALIMENTO PERROS/ROPA EDUARDO/BOMBACHAS EDUARDO/LIMA PARA EDUARDO/PAGO EDUARDO PREMIO/TRANSFERENCIAS TUERTO/PROVISTA EDUARDO → SUELDO JORNAL
-PAGO EDUARDO (cuando dice encargado) → SUELDO ENCARGADO
-PORTERA/PIQUES/TORNILLOS/CLAVOS/AISLADORES/BATERIAS/BULONES MANGA/CANDADOS/LIMA Y ACEITE MOTOSIERRA/MANTENIMIENTO CAMPO/PAGO LIMPIEZA → MANTENIMIENTO CAMPO
-SERVICIO TRACTOR/ACEITE GRUPO/ACEITE TRACTOR/ARREGLO ZORRA Y MAQUINARIA/SERVICIO CUATRI/MANTENIMIENTO MOTO/REPUESTOS MOTO/CAMARA MOTO/ARREGLO CUBIERTAS → MANTENIMIENTO MAQUINARIA
-INSUMOS (sin especificar)/GASOIL CHILQUERA/COMBUSTIBLE CHILQUERA/FERTILIZANTE → VERDEOS Y PASTURAS
-INSUMOS VETERINARIOS/INSUMOS VETERINATIOS/CARAVANAS → INSUMOS VETERINARIOS
-FLETE ALIMENTO/ENVIO FLETE ALIMENTO → ALIMENTACION RECRIA
-PAGO LAURA TACTO/ECOGRAFIAS/PAGO ECOGRAFIAS → TRABAJOS VETERINARIOS
-BREEDPLAN/PAGO ARU INSCRIPCION → GASTOS DATOS Y PEDEGREE
-PAGO FLETES/GUIAS → GASTOS VENTAS GANADERAS
-ENVIO PANTALLAS/PANTALLAS CAMPO/ENVIO CABLES/INVERSOR LUZ → ALQUILER ESTRUCTURA
-PAGO ETIENNE/PAGO BINLADEN/GASTOS CONTRATO NUEVO MARTIN/ALQUILER → ALQUILER
-CONTADOR/PAGO CONTADOR → CREACION INICIO EMPRESA Y CONTADOR
-TELEFONO/TELEFONO CAMPO/TELEFONO JONI → TELEFONO
-BPS/PAGO BPS → BPS
-ADMINISTRATIVOS/COMIDA AGUSTIN/PAGO DAC/ENCOMIENDAS → GASTOS ADM
-CUBIERTAS CAMIONETA → VEHICULOS
-TIJERA → COMPRA HERRAMIENTAS
-COCINA A LEÑA → ESTRUCTURA GANADERA
-RETIRO PABLO/DIVIDENDO PABLO/PAGO PABLO → registrar_dividendo socio:PABLO MASNATTA
-RETIRO JONI/DIVIDENDO JONI/RETIRO JONATAN/PAGO JONI → registrar_dividendo socio:JONATAN D ASTOLFO
-PAGO DIEGO/PAGO CUENTA DIEGO/PAGO FDIEGO/PAGO DIEGO DEBITO/PAGO CUENTA CORRIENTE DIEGO/PAGO CHEQUE → PAGOS CUENTA CORRIENTE (proveedor: Diego Pioli)
-
-PROVEEDORES CONOCIDOS (cuentas corrientes):
-- AMAKAIK — compra de ganado
-- MERCADO RURAL — insumos varios, siempre cuenta corriente
-- ZAMBRANO INSUMOS / ZAMBRANO Y CIA — insumos veterinarios y campo
-- DIEGO PIOLI — cuenta corriente, pagos frecuentes
-- SELECTA SRL — servicios
-- INVITRO — servicios veterinarios/genética
-Cuando el detalle menciona estos nombres → registrar con ese proveedor
-
-REGLAS CRÍTICAS:
-- Vocabulario propio del usuario arriba → respetar siempre ese mapeo
-- Si el nombre coincide con un proveedor conocido → usar accion pago_proveedor, NO registrar como sueldo
-- "pago a [nombre]" con nombre en proveedores → SIEMPRE es pago_proveedor
+${promptBot.ACCIONES_COMUNES}
 - Gastos en pesos ARS → el sistema los convierte automáticamente a kg carne usando MAG semana anterior
 - "borrar", "eliminar", "anular" + ID → usar borrar_transaccion (borra permanentemente)
 - "corregir", "editar", "cambiar" + ID → usar editar_transaccion
@@ -3455,7 +3369,7 @@ async function procesarImagen(mediaUrl, mediaType, bodyText) {
 
   const prompt = `Sos el asistente financiero de VIDELA, Cabaña Amakaik (empresa ganadera argentina).
 Analiza esta imagen (ticket, factura o comprobante) y extrae los datos.
-FECHA HOY: ${hoy}. TC BROU: ${tc ? `$${tc.toFixed(2)} ARS/kg carne` : 'no disponible'}.
+FECHA HOY: ${hoy}. PRECIO MAG: ${tc ? `$${tc.toFixed(2)} ARS/kg carne` : 'no disponible'}.
 MONEDA SISTEMA: ARS + kg carne. Cada monto en ARS se convierte a kg carne con precio MAG.
 CATEGORIAS: ALQUILER, ALQUILER ESTRUCTURA, ALIMENTACION RECRIA, ALIMENTACION CRIA, TERMINACION, INSUMOS VETERINARIOS, TRABAJOS VETERINARIOS, COMBUSTIBLE CAMPO, COMBUSTIBLE VIATICOS, SUELDO JORNAL, SUELDO ENCARGADO, SUELDO ADM, VERDEOS Y PASTURAS, ESTRUCTURA GANADERA, MANTENIMIENTO CAMPO, MANTENIMIENTO MAQUINARIA, GASTOS VENTAS GANADERAS, INVERSION MAQUINARIA, COMPRA GANADO, COMPRA HERRAMIENTAS, BPS, GASTOS ADM, PROVISTA, VEHICULOS, TELEFONO, INTERESES, OTROS
 Responde SOLO con JSON valido sin texto extra ni markdown:
@@ -5557,7 +5471,7 @@ app.get("/api/informe-pdf", async (req, res) => {
 
     if (tc) {
       doc.fontSize(8).fill(colorGris).font('Helvetica')
-         .text(`TC BROU: $${tc.toFixed(2)} ARS/kg carne`, 50, y);
+         .text(`PRECIO MAG: $${tc.toFixed(2)} ARS/kg carne`, 50, y);
       y += 18;
     }
 
@@ -5870,7 +5784,7 @@ app.get("/api/informe-mensual-pdf", async (req, res) => {
     doc.fontSize(12).fill('#c8e6c8').font('Helvetica')
        .text(`Informe Mensual — ${mesesNombres[mes]} ${anio}`, 50, 62);
     doc.fontSize(9).fill('#a0c8a0')
-       .text(`Generado: ${new Date().toLocaleDateString('es-UY')}${tc ? ` | TC BROU: $${tc.toFixed(2)} ARS/kg carne` : ''}`, 50, 80);
+       .text(`Generado: ${new Date().toLocaleDateString('es-UY')}${tc ? ` | PRECIO MAG: $${tc.toFixed(2)} ARS/kg carne` : ''}`, 50, 80);
 
     let y = 120;
 
