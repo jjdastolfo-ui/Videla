@@ -34,7 +34,13 @@
 // una prueba que lo verifica: si alguien mete "dólares" o "kg carne" acá,
 // pruebas/prompt.js falla antes de que se suba. (La función construir() de más
 // abajo sí habla de dólares, y está bien: la usan solo Improlux y Amakaik.)
-const ACCIONES_COMUNES = String.raw`{"accion":"pago_parcial_inversor","inversor":"nombre","monto":0,"fecha":"YYYY-MM-DD","notas":""}
+const ACCIONES_COMUNES = String.raw`{"accion":"editar_pago_cc","id":0,"monto":0,"fecha":"YYYY-MM-DD","proveedor":"","medio":"","notas":""}
+{"accion":"borrar_pago_cc","id":0}
+{"accion":"editar_proveedor","proveedor":"nombre actual","nombre":"nombre nuevo","notas":""}
+{"accion":"borrar_proveedor","proveedor":"nombre"}
+// editar_pago_cc / borrar_pago_cc: corrigen o deshacen un pago a proveedor ya cargado. El "id" es el numero que muestra ver_cc_detalle al lado de cada pago. Mandá SOLO los campos que cambian. Esto NO toca el flujo de caja: el gasto entro con la compra, el pago solo cancela deuda.
+// editar_proveedor: renombra y arrastra sus compras y sus pagos, que se identifican por nombre. borrar_proveedor: solo si no tiene ningun movimiento.
+{"accion":"pago_parcial_inversor","inversor":"nombre","monto":0,"fecha":"YYYY-MM-DD","notas":""}
 {"accion":"ver_inversor","inversor":"nombre"}
 {"accion":"editar_inversor","id":0,"fecha":"YYYY-MM-DD","capital":0,"tasa":0.08,"nombre":"","notas":""}
 {"accion":"borrar_inversor","id":0}

@@ -1854,8 +1854,9 @@ function getSaldoProveedorKg(proveedor) {
 }
 
 function getDetalleCuentaCorriente(proveedor) {
+  // El id viaja con cada línea: sin él no se puede corregir un pago después.
   const compras = db.prepare(`
-    SELECT fecha, concepto, detalle, egreso as monto, 'COMPRA' as tipo, created_at
+    SELECT id, fecha, concepto, detalle, egreso as monto, 'COMPRA' as tipo, created_at
     FROM transacciones
     WHERE LOWER(proveedor) = LOWER(?)
     AND concepto != 'PAGO CUENTA CORRIENTE'
@@ -1863,7 +1864,7 @@ function getDetalleCuentaCorriente(proveedor) {
     ORDER BY fecha ASC, created_at ASC
   `).all(proveedor);
   const pagos = db.prepare(`
-    SELECT fecha, 'PAGO' as concepto, COALESCE(notas, medio) as detalle, monto, 'PAGO' as tipo, created_at
+    SELECT id, fecha, 'PAGO' as concepto, COALESCE(notas, medio) as detalle, monto, 'PAGO' as tipo, created_at
     FROM cc_movimientos
     WHERE LOWER(proveedor) = LOWER(?)
     ORDER BY fecha ASC, created_at ASC
@@ -2692,6 +2693,101 @@ async function ejecutarAccion(accion) {
     return `✅ Inversor registrado!\n👤 ${inversor}\n💰 Capital: $${fmt(cap)} ARS · ${fmtKg(capKg)} kg carne\n📥 Ingresó al flujo como cash\n📈 Tasa: ${(parseFloat(tasa || 0.08) * 100).toFixed(1)}% anual sobre kg\n📅 ${fecha}`;
   }
 
+  // ── CORREGIR PAGOS DE CUENTA CORRIENTE ─────────────────────────────────────
+  // Un pago a proveedor se podía cargar pero no arreglar: cc_movimientos tenía
+  // un INSERT y ningún UPDATE ni DELETE. Si el monto, la fecha o el proveedor
+  // salían mal, el saldo quedaba mal para siempre y no había forma de tocarlo.
+  //
+  // Importante: el pago NO se registra como egreso en el flujo. El gasto ya
+  // entró cuando se hizo la compra; el pago solo cancela la deuda. Por eso
+  // corregirlo mueve el saldo del proveedor y nada más.
+
+  if (accion.accion === "editar_pago_cc" || accion.accion === "editar_pago_proveedor") {
+    const id = parseInt(accion.id, 10);
+    if (!id) return `❌ Necesito el número del pago. Decí "ver cuenta <proveedor>" para verlos.`;
+    const pago = db.prepare("SELECT * FROM cc_movimientos WHERE id = ?").get(id);
+    if (!pago) return `❌ No encontré el pago #${id}.`;
+
+    const monto = accion.monto !== undefined && accion.monto !== "" && accion.monto !== null ? parseFloat(accion.monto) : null;
+    const fecha = accion.fecha || null;
+    const proveedor = accion.proveedor !== undefined && String(accion.proveedor).trim() ? String(accion.proveedor).trim() : null;
+    const medio = accion.medio !== undefined && String(accion.medio).trim() ? String(accion.medio).trim() : null;
+    const notas = accion.notas !== undefined ? String(accion.notas) : null;
+
+    if (monto !== null && !(monto > 0)) return "❌ El monto tiene que ser mayor a cero.";
+    if (fecha && !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return "❌ La fecha tiene que ser YYYY-MM-DD.";
+    if (monto === null && !fecha && !proveedor && !medio && notas === null)
+      return "❌ No me dijiste qué cambiar. Podés corregir monto, fecha, proveedor, medio o notas.";
+    if (proveedor && !db.prepare("SELECT 1 FROM cuentas_corrientes WHERE LOWER(proveedor) = LOWER(?)").get(proveedor))
+      return `❌ "${proveedor}" no está dado de alta como cuenta corriente. Creálo primero o revisá el nombre.`;
+
+    const antes = { proveedor: pago.proveedor, monto: pago.monto, fecha: pago.fecha };
+    const campos = {};
+    if (monto !== null) campos.monto = monto;
+    if (fecha) campos.fecha = fecha;
+    if (proveedor) campos.proveedor = proveedor;
+    if (medio) campos.medio = medio;
+    if (notas !== null) campos.notas = notas;
+    const sets = Object.keys(campos).map(k => `${k} = ?`).join(", ");
+    db.prepare(`UPDATE cc_movimientos SET ${sets} WHERE id = ?`).run(...Object.values(campos), id);
+
+    const cambios = [];
+    if (monto !== null) cambios.push(`monto: ${fmt(antes.monto)} → ${fmt(monto)}`);
+    if (fecha) cambios.push(`fecha: ${antes.fecha} → ${fecha}`);
+    if (proveedor) cambios.push(`proveedor: ${antes.proveedor} → ${proveedor}`);
+    if (medio) cambios.push(`medio: ${medio}`);
+    if (notas !== null) cambios.push("notas actualizadas");
+
+    // Si cambió de proveedor, los dos saldos se movieron
+    const saldos = [`💰 ${campos.proveedor || antes.proveedor}: ${fmt(getSaldoProveedor(campos.proveedor || antes.proveedor))}`];
+    if (proveedor && proveedor.toLowerCase() !== antes.proveedor.toLowerCase())
+      saldos.push(`💰 ${antes.proveedor}: ${fmt(getSaldoProveedor(antes.proveedor))}`);
+
+    return `✅ Pago corregido [#${id}]\n\n${cambios.map(c => "• " + c).join("\n")}\n\n${saldos.join("\n")}\n\n💡 El flujo de caja no se mueve: el gasto ya había entrado con la compra.`;
+  }
+
+  if (accion.accion === "borrar_pago_cc" || accion.accion === "deshacer_pago_cc" || accion.accion === "borrar_pago_proveedor") {
+    const id = parseInt(accion.id, 10);
+    if (!id) return `❌ Necesito el número del pago. Decí "ver cuenta <proveedor>" para verlos.`;
+    const pago = db.prepare("SELECT * FROM cc_movimientos WHERE id = ?").get(id);
+    if (!pago) return `❌ No encontré el pago #${id}.`;
+    db.prepare("DELETE FROM cc_movimientos WHERE id = ?").run(id);
+    return `↩️ Pago deshecho [#${id}]\n🏪 ${pago.proveedor}\n📅 era del ${pago.fecha} por ${fmt(pago.monto)}\n\n💰 Saldo ahora: ${fmt(getSaldoProveedor(pago.proveedor))}\n\n💡 Vuelve a figurar como deuda, que es lo que era antes de cargar el pago.`;
+  }
+
+  // Renombrar un proveedor arrastra sus compras y sus pagos, que se identifican
+  // por nombre: si se cambia en un solo lado, el saldo se parte en dos.
+  if (accion.accion === "editar_proveedor" || accion.accion === "renombrar_proveedor") {
+    const viejo = String(accion.proveedor || "").trim();
+    const nuevo = String(accion.nombre || accion.nuevo_nombre || "").trim();
+    if (!viejo || !nuevo) return "❌ Necesito el proveedor y el nombre nuevo.";
+    const existe = db.prepare("SELECT * FROM cuentas_corrientes WHERE LOWER(proveedor) = LOWER(?)").get(viejo);
+    if (!existe) return `❌ No encontré el proveedor "${viejo}".`;
+    if (nuevo.toLowerCase() !== viejo.toLowerCase() &&
+        db.prepare("SELECT 1 FROM cuentas_corrientes WHERE LOWER(proveedor) = LOWER(?)").get(nuevo))
+      return `❌ Ya existe un proveedor "${nuevo}". Elegí otro nombre.`;
+
+    const nT = db.prepare("UPDATE transacciones SET proveedor = ? WHERE LOWER(proveedor) = LOWER(?)").run(nuevo, viejo).changes;
+    const nC = db.prepare("UPDATE cc_movimientos SET proveedor = ? WHERE LOWER(proveedor) = LOWER(?)").run(nuevo, viejo).changes;
+    db.prepare("UPDATE cuentas_corrientes SET proveedor = ? WHERE id = ?").run(nuevo, existe.id);
+    if (accion.notas !== undefined) db.prepare("UPDATE cuentas_corrientes SET notas = ? WHERE id = ?").run(String(accion.notas), existe.id);
+
+    return `✅ Proveedor renombrado\n🏪 ${viejo} → ${nuevo}\n\n🔁 ${nT} compra(s) y ${nC} pago(s) siguieron el nombre\n💰 Saldo: ${fmt(getSaldoProveedor(nuevo))}`;
+  }
+
+  if (accion.accion === "borrar_proveedor" || accion.accion === "eliminar_proveedor") {
+    const nombre = String(accion.proveedor || "").trim();
+    if (!nombre) return "❌ Necesito el nombre del proveedor.";
+    const existe = db.prepare("SELECT * FROM cuentas_corrientes WHERE LOWER(proveedor) = LOWER(?)").get(nombre);
+    if (!existe) return `❌ No encontré el proveedor "${nombre}".`;
+    const compras = db.prepare("SELECT COUNT(*) n FROM transacciones WHERE LOWER(proveedor) = LOWER(?) AND egreso > 0").get(nombre).n;
+    const pagos = db.prepare("SELECT COUNT(*) n FROM cc_movimientos WHERE LOWER(proveedor) = LOWER(?)").get(nombre).n;
+    if (compras || pagos)
+      return `❌ No puedo borrar "${nombre}": tiene ${compras} compra(s) y ${pagos} pago(s) cargados.\nBorrar la ficha dejaría esos movimientos huérfanos y el saldo sin dueño. Si ya no opera con él, dejalo en cero y listo.`;
+    db.prepare("DELETE FROM cuentas_corrientes WHERE id = ?").run(existe.id);
+    return `🗑️ Proveedor "${nombre}" eliminado. No tenía movimientos.`;
+  }
+
   // ── INVERSORES: PAGOS, CORRECCIONES Y VUELTA ATRÁS ─────────────────────────
   // Un inversor vive en dos lugares: su ficha y los movimientos de caja que
   // generó. Cualquier cosa que se toque acá corrige los dos juntos, porque si
@@ -2946,7 +3042,9 @@ async function ejecutarAccion(accion) {
     const saldo = getSaldoProveedor(proveedor);
     const lineas = detalle.slice(-15).map(t => {
       const emoji = t.tipo === 'COMPRA' ? '📤' : '💳';
-      return `${emoji} ${t.fecha} · ${t.detalle||t.concepto} · $${fmt(t.monto)} · Saldo: $${fmt(t.saldo_acumulado)}`;
+      // El número solo en los pagos: son los que se pueden corregir desde acá.
+      const ref = t.tipo === 'PAGO' ? ` [pago #${t.id}]` : "";
+      return `${emoji} ${t.fecha} · ${t.detalle||t.concepto} · ${fmt(t.monto)}${ref} · Saldo: ${fmt(t.saldo_acumulado)}`;
     }).join("\n");
     return `📊 *CC ${proveedor}*\n\n${lineas}\n\n💰 Saldo actual: $${fmt(saldo)} ARS`;
   }
